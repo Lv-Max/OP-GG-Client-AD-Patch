@@ -31,7 +31,7 @@ func main() {
 			time.Sleep(2 * time.Second)
 		}
 		port := randomPort()
-		if err := spawn(exe, port); err != nil {
+		if err := spawn(exe, fmt.Sprintf("--inspect-brk=127.0.0.1:%d", port)); err != nil {
 			fatal("failed to start client: " + err.Error())
 		}
 		if lastErr = inject(port); lastErr == nil {
@@ -41,8 +41,14 @@ func main() {
 		}
 	}
 
-	// Never leave the user worse off: the client is running, just unpatched.
+	// Never leave the user worse off. A failed attempt can leave the client
+	// parked waiting for a debugger, so start it again the ordinary way.
 	fmt.Println("patch not applied:", lastErr.Error())
+	killRunning()
+	time.Sleep(2 * time.Second)
+	if err := spawn(exe); err != nil {
+		fatal("failed to start client: " + err.Error())
+	}
 	fmt.Println("the client is running normally (no changes made).")
 	holdOpen()
 }
@@ -68,27 +74,11 @@ func inject(port int) error {
 	}
 	defer c.close()
 
-	if _, err := c.send("Runtime.enable", nil, 5*time.Second); err != nil {
+	if err := applyPatch(c); err != nil {
 		return err
 	}
-	c.send("Runtime.runIfWaitingForDebugger", nil, 5*time.Second) // no-op under --inspect
-
-	// Retry until it takes (the app's modules need to be loaded first).
-	deadline := time.Now().Add(15 * time.Second)
-	var last string
-	for time.Now().Before(deadline) {
-		v, err := c.evaluate(installJS, 6*time.Second)
-		if err != nil {
-			return err
-		}
-		last = v
-		if strings.HasPrefix(v, "ok:") {
-			c.evaluate(closeInspectorJS, 3*time.Second)
-			return nil
-		}
-		time.Sleep(150 * time.Millisecond)
-	}
-	return fmt.Errorf("hook did not take (last: %q)", last)
+	c.evaluate(closeInspectorJS, 20*time.Second)
+	return nil
 }
 
 // --- environment helpers ---------------------------------------------------
@@ -126,8 +116,8 @@ func killRunning() bool {
 	return true
 }
 
-func spawn(exe string, port int) error {
-	cmd := exec.Command(exe, fmt.Sprintf("--inspect=127.0.0.1:%d", port))
+func spawn(exe string, args ...string) error {
+	cmd := exec.Command(exe, args...)
 	cmd.Dir = filepath.Dir(exe)
 	if err := cmd.Start(); err != nil {
 		return err
