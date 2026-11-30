@@ -33,9 +33,9 @@ CI builds the same binary on every tag push and manual run (see
 
 | File | Purpose |
 |---|---|
-| [`launcher/main.go`](launcher/main.go) | Locate the client, launch it with the inspector, drive the injection, detach. |
+| [`launcher/main.go`](launcher/main.go) | Locate the client, launch it paused under the inspector, detach. Falls back to a normal launch if the patch does not take. |
 | [`launcher/cdp.go`](launcher/cdp.go) | Minimal Chrome DevTools Protocol client over the inspector WebSocket. |
-| [`launcher/inject.go`](launcher/inject.go) | The JavaScript hook run inside the client's main process. |
+| [`launcher/inject.go`](launcher/inject.go) | The JavaScript hook run inside the client's main process, and the steps that install it before the app's own code starts. |
 
 ## ⚠️ Disclaimer
 

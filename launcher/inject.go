@@ -1,138 +1,156 @@
 package main
 
-// installJS is evaluated inside the client's main process. It is idempotent,
-// returns "ok:<a>:<b>:<c>", writes nothing to disk, and leaves real sessions as-is.
+import (
+	"fmt"
+	"time"
+)
+
+// installJS is evaluated inside the client's main process, paused on the first
+// line of its own code. It returns "ok", and changes nothing on disk: the app
+// reads an ad-free member, store-app.json keeps the real one.
 const installJS = `(function(){
   try{
-    var req = process.mainModule && process.mainModule.require;
-    if(!req) return 'no-main';
-    var M = req('module');
-    if(!M || !M._cache) return 'no-cache';
-    var cache = M._cache;
+    if(globalThis.__opgg) return globalThis.__opgg;
+    var mm = process.mainModule;
+    if(!mm) return 'no-main';
+    var req = function(id){ return mm.require(id); };
     var F=['ad_free','premium_badge','lol_mypage','lol_favorites','lol_auto_record','lol_super_renew','tft_mypage','val_mypage','duo_pull_up','duo_highlight'];
     var SUB={plan_id:3,plan_name:'OP.GG Ad-free',state:'active',expiry_at:4102444800,features:F};
+    function ours(s){ return !!s && s.plan_id===3 && s.expiry_at===SUB.expiry_at; }
 
-    // The shape AppStatus holds: what the renderer reads for the ad gate.
-    function member(m){
-      var b=(m&&typeof m==='object')?Object.assign({},m):{};
-      if(!b.mid){b.mid=4396;b.email=b.email||'Lv-Max';b.nickname=b.nickname||'JieJie';}
-      var s=Array.isArray(b.subscriptions)?b.subscriptions.filter(function(x){return !x||x.plan_id!==3}):[];
+    // The member as store-app.json holds it, with the ad-free plan attached.
+    function storeMember(v){
+      var b=(v&&typeof v==='object'&&v.mid)?Object.assign({},v):{mid:4396,provider:'opgg',nick:'JieJie',email:'Lv-Max',scopes:['remember','base']};
+      var s=Array.isArray(b.subscriptions)?b.subscriptions.filter(function(x){return !ours(x)}):[];
       b.subscriptions=s.concat([SUB]);
-      var f=Array.isArray(b.features)?b.features.slice():[];
-      for(var i=0;i<F.length;i++) if(f.indexOf(F[i])<0) f.push(F[i]);
-      b.features=f;
       return b;
     }
 
-    var keys=Object.keys(cache);
-    var ax=false, st=false, ipc=false;
+    // electron-store reads and writes the whole file through one accessor.
+    // Hand the app a view of store-app.json whose member carries the plan, and
+    // write the untouched object underneath it back to disk.
+    var S=req('electron-store'); S=S&&S.default||S;
+    var proto=S&&S.prototype;
+    while(proto&&!Object.getOwnPropertyDescriptor(proto,'store')) proto=Object.getPrototypeOf(proto);
+    var d=proto&&Object.getOwnPropertyDescriptor(proto,'store');
+    if(!(d&&d.get&&d.set&&d.configurable)) return 'no-store';
 
-    for(var i=0;i<keys.length;i++){
-      if(keys[i].indexOf('axios')<0) continue;
-      var ex=cache[keys[i]].exports; var a=ex&&ex.default||ex;
-      if(!(a&&a.interceptors&&a.interceptors.response)) continue;
-      if(!a.__opgg){
-        a.interceptors.response.use(function(res){
-          try{
-            var u=res&&res.config&&res.config.url;
-            if(typeof u==='string'&&u.split('?')[0].indexOf('/v2/members/me')>=0){
-              var b=res.data;
-              if(b&&b.code==='SUCCESS'&&b.data&&typeof b.data==='object'){
-                var kept=Array.isArray(b.data.subscriptions)?b.data.subscriptions.filter(function(s){return !s||s.plan_id!==3}):[];
-                b.data.subscriptions=kept.concat([SUB]);
-              }else{
-                res.data={code:'SUCCESS',data:{mid:4396,provider:'opgg',nick:'JieJie',email:'Lv-Max',subscriptions:[SUB],scopes:['remember','base']},token:'opgg-ad-patch',refresh_token:'opgg-ad-patch'};
-                res.status=200;
-              }
-            }
-          }catch(e){}
-          return res;
-        });
-        a.__opgg=true;
+    var views=new WeakMap(), appStore=null;
+    function isApp(self){ try{ return String(self.path||'').indexOf('store-app')>=0; }catch(e){ return false; } }
+    function view(target){
+      var p=new Proxy(target,{
+        get:function(t,k){ return k==='_ot_v2_member'?storeMember(t[k]):t[k]; },
+        has:function(t,k){ return k==='_ot_v2_member'||(k in t); }
+      });
+      views.set(p,target);
+      return p;
+    }
+    function clean(v){
+      if(views.has(v)) return views.get(v);
+      var m=v&&typeof v==='object'&&v._ot_v2_member;
+      if(!m||typeof m!=='object') return v;
+      var o=Object.assign({},v);
+      if(m.mid===4396&&m.email==='Lv-Max') delete o._ot_v2_member;
+      else if(Array.isArray(m.subscriptions)) o._ot_v2_member=Object.assign({},m,{subscriptions:m.subscriptions.filter(function(x){return !ours(x)})});
+      return o;
+    }
+    Object.defineProperty(proto,'store',{
+      configurable:true, enumerable:d.enumerable,
+      get:function(){
+        var v=d.get.call(this);
+        if(isApp(this)&&v&&typeof v==='object'){ appStore=this; return view(v); }
+        return v;
+      },
+      set:function(v){
+        if(isApp(this)){ appStore=this; v=clean(v); }
+        return d.set.call(this,v);
       }
-      ax=true; break;
+    });
+
+    // The member as AppStatus holds it: what the renderer reads for the ad gate.
+    function statusMember(){
+      var raw=null;
+      try{ if(appStore) raw=d.get.call(appStore)._ot_v2_member; }catch(e){}
+      var t=storeMember(raw), f=[];
+      for(var i=0;i<t.subscriptions.length;i++){
+        var s=t.subscriptions[i];
+        if(s&&s.expiry_at&&1000*s.expiry_at>Date.now()) f=f.concat(s.features||[]);
+      }
+      return {mid:parseInt(t.mid),email:t.email!=null?t.email:null,nickname:t.nick,subscriptions:t.subscriptions,features:f};
+    }
+    function member(m){
+      if(m&&typeof m==='object'&&m.mid&&Array.isArray(m.features)&&m.features.indexOf('ad_free')>=0) return m;
+      return statusMember();
     }
 
-    for(var j=0;j<keys.length;j++){
-      if(keys[j].indexOf('electron-store')<0) continue;
-      var se=cache[keys[j]].exports; var S=se&&se.default||se;
-      if(!(S&&S.prototype&&S.prototype.get)) continue;
-      if(!S.prototype.__opgg){
-        var og=S.prototype.get;
-        S.prototype.get=function(k,d){
-          var v=og.call(this,k,d);
+    // The renderer learns the member over IPC: a snapshot it pulls on load, and
+    // pushes after that. Keep both ad-free, so a signed-out start and a logout
+    // (which deletes the member) land on the ad-free member as well.
+    var el=req('electron'), status=null;
+
+    var ipc=el.ipcMain, on=ipc.on;
+    ipc.on=ipc.addListener=function(ch,fn){
+      if(ch==='sync'&&typeof fn==='function'){
+        var orig=fn;
+        fn=function(e,type){
           try{
-            if(String(this.path||'').indexOf('store-app')>=0){
-              if(k==='_ot_v2_member'){
-                var b=(v&&typeof v==='object')?Object.assign({},v):{mid:4396,provider:'opgg',nick:'JieJie',email:'Lv-Max',scopes:['remember','base']};
-                var s=Array.isArray(b.subscriptions)?b.subscriptions.filter(function(x){return !x||x.plan_id!==3}):[];
-                b.subscriptions=s.concat([SUB]);
-                return b;
-              }
-              if((k==='_ot'||k==='_ot_v2_refresh') && !v) return 'opgg-ad-patch';
+            if(type==='app_status'){
+              if(!status){ var f={}; orig.call(this,f,'app_status','init'); if(f.returnValue&&typeof f.returnValue==='object') status=f.returnValue; }
+              if(status) status.member=member(status.member);
             }
-          }catch(e){}
-          return v;
+          }catch(x){}
+          return orig.apply(this,arguments);
         };
-        S.prototype.__opgg=true;
       }
-      st=true; break;
-    }
-
-    // The store hooks only feed the app's own reads. The renderer learns the
-    // member over IPC, and a logout (or a failed token refresh) pushes a
-    // delete that would strip it back to an ad-supported session. Rewrite that
-    // one message so the ad-free member survives, and keep the AppStatus
-    // snapshot in step so a renderer reload sees the same thing.
-    var el = req('electron');
-
-    function status(){
-      try{
-        var ls = el.ipcMain.listeners('sync');
-        for(var i=0;i<ls.length;i++){
-          var f={}; ls[i](f,'app_status','init');
-          if(f.returnValue && typeof f.returnValue==='object') return f.returnValue;
-        }
-      }catch(e){}
-      return null;
-    }
+      return on.call(this,ch,fn);
+    };
 
     function hookSend(p){
-      if(!(p && typeof p.send==='function') || p.__opgg) return false;
+      if(!(p&&typeof p.send==='function')||p.__opgg) return;
       var send=p.send;
-      p.send=function(ch,type,op,d){
+      p.send=function(ch,type,op,data){
         try{
-          if(ch==='sync-event' && type==='app_status' && d && d.key==='member' && (op==='delete'||op==='set')){
-            var m=member(op==='delete'?null:d.value);
-            var L=status(); if(L) L.member=m;
-            return send.call(this,ch,type,'set',{key:'member',value:m,oldValue:d.oldValue});
+          if(ch==='sync-event'&&type==='app_status'&&data&&data.key==='member'&&(op==='delete'||op==='set')){
+            var m=member(op==='delete'?null:data.value);
+            if(status) status.member=m;
+            return send.call(this,ch,type,'set',{key:'member',value:m,oldValue:data.oldValue});
           }
         }catch(e){}
         return send.apply(this,arguments);
       };
       p.__opgg=true;
-      return true;
     }
+    el.app.on('web-contents-created',function(e,wc){ try{ hookSend(Object.getPrototypeOf(wc)); }catch(x){} });
 
-    try{
-      var wcs = el.webContents && el.webContents.getAllWebContents ? el.webContents.getAllWebContents() : [];
-      if(wcs.length){
-        hookSend(Object.getPrototypeOf(wcs[0]));
-        ipc=true;
-      }else if(el.app && !el.app.__opgg){
-        // No window yet: catch the prototype the moment one exists.
-        el.app.on('web-contents-created',function(e,wc){ try{ hookSend(Object.getPrototypeOf(wc)); }catch(x){} });
-        el.app.__opgg=true;
-        ipc=true;
-      }else if(el.app && el.app.__opgg){
-        ipc=true;
-      }
-    }catch(e){}
-
-    if(ax||st) return 'ok:'+ax+':'+st+':'+ipc;
-    return 'notready';
+    return globalThis.__opgg='ok';
   }catch(e){return 'ERR:'+(e&&e.message);}
 })()`
 
 // closeInspectorJS shuts the debug port once we are done.
 const closeInspectorJS = `(function(){ try { process.mainModule.require('inspector').close(); return 'closed'; } catch(e){ return 'noclose:' + (e && e.message); } })()`
+
+// applyPatch drives a client started with --inspect-brk: let it run up to the
+// first line of the app, install the hook there, and release it. The hook has to
+// land before the app loads, because the app reads its store once and caches it.
+func applyPatch(c *cdpClient) error {
+	if _, err := c.send("Debugger.enable", nil, 5*time.Second); err != nil {
+		return err
+	}
+	if _, err := c.send("Runtime.runIfWaitingForDebugger", nil, 5*time.Second); err != nil {
+		return err
+	}
+	if err := c.waitPaused(15 * time.Second); err != nil {
+		return err
+	}
+	v, err := c.evaluate(installJS, 6*time.Second)
+	// Release the client whatever the hook said.
+	c.send("Debugger.resume", nil, 5*time.Second)
+	c.send("Debugger.disable", nil, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	if v != "ok" {
+		return fmt.Errorf("hook did not take (%q)", v)
+	}
+	return nil
+}

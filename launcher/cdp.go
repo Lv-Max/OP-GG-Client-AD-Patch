@@ -20,12 +20,7 @@ type cdpClient struct {
 	nextID  int
 	pending map[int]chan json.RawMessage
 
-	events chan cdpEvent
-}
-
-type cdpEvent struct {
-	Method string
-	Params json.RawMessage
+	paused chan struct{} // one tick per Debugger.paused
 }
 
 func inspectorWebSocketURL(port int, timeout time.Duration) (string, error) {
@@ -51,7 +46,8 @@ func inspectorWebSocketURL(port int, timeout time.Duration) (string, error) {
 func dialCDP(wsURL string) (*cdpClient, error) {
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 10 * time.Second,
-		// The inspector can send large frames (getScriptSource ~1.8MB).
+		// A message larger than the write buffer goes out fragmented, and the
+		// Node inspector drops the connection on a fragmented frame.
 		ReadBufferSize:  1 << 20,
 		WriteBufferSize: 1 << 20,
 	}
@@ -63,7 +59,7 @@ func dialCDP(wsURL string) (*cdpClient, error) {
 	c := &cdpClient{
 		ws:      ws,
 		pending: make(map[int]chan json.RawMessage),
-		events:  make(chan cdpEvent, 256),
+		paused:  make(chan struct{}, 8),
 	}
 	go c.readLoop()
 	return c, nil
@@ -79,7 +75,7 @@ func (c *cdpClient) readLoop() {
 			}
 			c.pending = map[int]chan json.RawMessage{}
 			c.mu.Unlock()
-			close(c.events)
+			close(c.paused)
 			return
 		}
 		var msg struct {
@@ -87,7 +83,6 @@ func (c *cdpClient) readLoop() {
 			Result json.RawMessage `json:"result"`
 			Error  json.RawMessage `json:"error"`
 			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
 		}
 		if json.Unmarshal(data, &msg) != nil {
 			continue
@@ -107,17 +102,27 @@ func (c *cdpClient) readLoop() {
 			}
 			continue
 		}
-		// scriptParsed is a flood (1000+ at startup); drop it so it can never
-		// crowd Debugger.paused out of the bounded events channel.
-		if msg.Method == "Debugger.scriptParsed" {
-			continue
-		}
-		if msg.Method != "" {
+		// The only event we act on. Everything else (scriptParsed alone is a
+		// flood of 1000+ at startup) is dropped.
+		if msg.Method == "Debugger.paused" {
 			select {
-			case c.events <- cdpEvent{Method: msg.Method, Params: msg.Params}:
+			case c.paused <- struct{}{}:
 			default:
 			}
 		}
+	}
+}
+
+// waitPaused blocks until the debugger reports a pause.
+func (c *cdpClient) waitPaused(timeout time.Duration) error {
+	select {
+	case _, ok := <-c.paused:
+		if !ok {
+			return fmt.Errorf("connection closed before the client paused")
+		}
+		return nil
+	case <-time.After(timeout):
+		return fmt.Errorf("client did not pause within %s", timeout)
 	}
 }
 
@@ -162,7 +167,8 @@ func (c *cdpClient) close() {
 }
 
 // evaluate runs an expression in the default (main-process) context and returns
-// the string value, if any.
+// the string value, if any. No awaitPromise: it never settles while the client
+// is paused.
 func (c *cdpClient) evaluate(expr string, timeout time.Duration) (string, error) {
 	res, err := c.send("Runtime.evaluate", map[string]any{
 		"expression":    expr,
