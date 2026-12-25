@@ -12,18 +12,48 @@ import (
 )
 
 // Launches the unmodified OP.GG client, applies the ad-free state at runtime,
-// then detaches. Nothing on disk is changed.
+// then detaches. The installation and the account store are left alone.
 
 func main() {
 	fmt.Println("OP.GG Launcher - https://github.com/Lv-Max/OP-GG-Client-AD-Patch")
 
-	exe, err := findClient()
+	options, err := parseOptions(os.Args[1:])
 	if err != nil {
 		fatal(err.Error())
 	}
+	exe, err := findClient(options.path)
+	if err != nil {
+		fatal(err.Error())
+	}
+	if options.lowMemory {
+		fmt.Println("low-memory mode (CPU rasterization)")
+	}
+	if !options.adBlock {
+		fmt.Println("ad blocking and privacy filters disabled")
+	}
 	killRunning()
 	fmt.Println("opening OP.GG...")
+	if options.adBlock {
+		err := options.startPatched(exe)
+		if err == nil {
+			fmt.Println("patch applied")
+			holdOpen()
+			return
+		}
+		// A failed attempt can leave the client paused. Restart without
+		// the patch and keep the selected rendering mode.
+		fmt.Println("patch not applied:", err)
+		killRunning()
+		time.Sleep(2 * time.Second)
+	}
+	if err := options.spawn(exe, 0); err != nil {
+		fatal("failed to start client: " + err.Error())
+	}
+	fmt.Println("OP.GG started without the patch.")
+	holdOpen()
+}
 
+func (options launchOptions) startPatched(exe string) error {
 	var lastErr error
 	for attempt := 1; attempt <= 2; attempt++ {
 		if attempt > 1 {
@@ -31,26 +61,14 @@ func main() {
 			time.Sleep(2 * time.Second)
 		}
 		port := randomPort()
-		if err := spawn(exe, fmt.Sprintf("--inspect-brk=127.0.0.1:%d", port)); err != nil {
-			fatal("failed to start client: " + err.Error())
+		if err := options.spawn(exe, port); err != nil {
+			return err
 		}
 		if lastErr = inject(port); lastErr == nil {
-			fmt.Println("patch applied")
-			holdOpen()
-			return
+			return nil
 		}
 	}
-
-	// Never leave the user worse off. A failed attempt can leave the client
-	// parked waiting for a debugger, so start it again the ordinary way.
-	fmt.Println("patch not applied:", lastErr.Error())
-	killRunning()
-	time.Sleep(2 * time.Second)
-	if err := spawn(exe); err != nil {
-		fatal("failed to start client: " + err.Error())
-	}
-	fmt.Println("the client is running normally (no changes made).")
-	holdOpen()
+	return lastErr
 }
 
 // holdOpen keeps the console visible for a few seconds so a double-click user
@@ -83,12 +101,38 @@ func inject(port int) error {
 
 // --- environment helpers ---------------------------------------------------
 
-func findClient() (string, error) {
-	if len(os.Args) > 1 {
-		if fileExists(os.Args[1]) {
-			return os.Args[1], nil
+type launchOptions struct {
+	path      string
+	adBlock   bool
+	lowMemory bool
+}
+
+func parseOptions(args []string) (launchOptions, error) {
+	opts := launchOptions{adBlock: true, lowMemory: true}
+	for _, arg := range args {
+		switch {
+		case arg == "--no-adblock":
+			opts.adBlock = false
+		case arg == "--no-low-memory":
+			opts.lowMemory = false
+		case arg == "--low-memory":
+			return launchOptions{}, fmt.Errorf("low-memory mode is now on by default. Remove --low-memory from your shortcut")
+		case arg == "" || strings.HasPrefix(arg, "-") || opts.path != "":
+			return launchOptions{}, fmt.Errorf("usage: OP.GG Launcher.exe [--no-adblock] [--no-low-memory] [path to OP.GG.exe]")
+		default:
+			opts.path = arg
 		}
-		return "", fmt.Errorf("given path does not exist: %s", os.Args[1])
+	}
+	return opts, nil
+}
+
+func findClient(path string) (string, error) {
+	if path != "" {
+		// Resolve against the caller's directory before command sets cmd.Dir.
+		if fileExists(path) {
+			return filepath.Abs(path)
+		}
+		return "", fmt.Errorf("given path does not exist: %s", path)
 	}
 	candidates := []string{
 		filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "OP.GG", "OP.GG.exe"),
@@ -99,7 +143,7 @@ func findClient() (string, error) {
 			return p, nil
 		}
 	}
-	return "", fmt.Errorf("OP.GG.exe not found; pass its path as the first argument")
+	return "", fmt.Errorf("OP.GG.exe not found. Pass its path to the launcher")
 }
 
 func fileExists(p string) bool {
@@ -116,9 +160,21 @@ func killRunning() bool {
 	return true
 }
 
-func spawn(exe string, args ...string) error {
+func (opts launchOptions) command(exe string, port int) *exec.Cmd {
+	var args []string
+	if opts.adBlock && port > 0 {
+		args = append(args, fmt.Sprintf("--inspect-brk=127.0.0.1:%d", port))
+	}
+	if opts.lowMemory {
+		args = append(args, "--disable-gpu-rasterization")
+	}
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = filepath.Dir(exe)
+	return cmd
+}
+
+func (opts launchOptions) spawn(exe string, port int) error {
+	cmd := opts.command(exe, port)
 	if err := cmd.Start(); err != nil {
 		return err
 	}

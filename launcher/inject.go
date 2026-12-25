@@ -1,9 +1,13 @@
 package main
 
 import (
+	_ "embed"
 	"fmt"
 	"time"
 )
+
+//go:embed privacy.js
+var privacyJS string
 
 // installJS is evaluated inside the client's main process, paused on the first
 // line of its own code. It returns "ok", and changes nothing on disk: the app
@@ -143,6 +147,14 @@ func applyPatch(c *cdpClient) error {
 		return err
 	}
 	v, err := c.evaluate(installJS, 6*time.Second)
+	if err == nil && v == "ok" {
+		// Optional filters must never turn a working startup into a retry.
+		if report, filterErr := c.evaluate(privacyJS, 6*time.Second); filterErr != nil {
+			fmt.Println("privacy filters unavailable:", filterErr)
+		} else if report != "ok" {
+			fmt.Printf("privacy filters incomplete (%q)\n", report)
+		}
+	}
 	// Release the client whatever the hook said.
 	c.send("Debugger.resume", nil, 5*time.Second)
 	c.send("Debugger.disable", nil, 5*time.Second)
