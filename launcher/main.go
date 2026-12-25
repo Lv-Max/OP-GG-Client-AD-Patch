@@ -128,8 +128,9 @@ func parseOptions(args []string) (launchOptions, error) {
 
 func findClient(path string) (string, error) {
 	if path != "" {
+		// Resolve against the caller's directory before command sets cmd.Dir.
 		if fileExists(path) {
-			return path, nil
+			return filepath.Abs(path)
 		}
 		return "", fmt.Errorf("given path does not exist: %s", path)
 	}

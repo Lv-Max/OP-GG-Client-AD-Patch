@@ -1,9 +1,31 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
+
+func TestRelativeClientPath(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const dir = "OP.GG Desktop"
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	relative := filepath.Join(dir, "OP.GG.exe")
+	if err := os.WriteFile(relative, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := findClient(relative)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := (launchOptions{}).command(exe, 0)
+	if !filepath.IsAbs(cmd.Path) || !fileExists(cmd.Path) || cmd.Dir != filepath.Dir(cmd.Path) {
+		t.Fatalf("unexpected executable %q in %q", cmd.Path, cmd.Dir)
+	}
+}
 
 func TestLaunchOptions(t *testing.T) {
 	const client = "C:/Apps/OP.GG Desktop/OP.GG.exe"

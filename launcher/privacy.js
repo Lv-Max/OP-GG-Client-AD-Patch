@@ -81,6 +81,7 @@
     "https://vplayer.dawin.tv/*",
     "https://ad.ad4989.co.kr/cgi-bin/*",
     "https://content.overwolf.com/libs/ads/*",
+    "https://content.overwolf.com/monsdk/electron/*",
     "https://desktop-app-data.op.gg/content/production/advertisement/*",
     "https://desktop-app-data.op.gg/content/stage/advertisement/*",
     "https://www.googletagmanager.com/*",

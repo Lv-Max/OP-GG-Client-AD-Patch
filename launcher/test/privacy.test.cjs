@@ -117,10 +117,12 @@ test("sessions share one temporary preload and filter specific sites", t => {
   assert.ok(fs.existsSync(a.file));
   for (const s of [a, b]) {
     for (const item of ["static.zdassets.com/ekr/", "agent-api.op.gg/", "js.opgg.beer/",
+      "content.overwolf.com/monsdk/electron/",
       "www.googletagmanager.com/", "opgg.rybbit.com/api/", "op.gg/desktop/app/*/AIChatBot.*.js"]) {
       assert.ok(s.urls.includes("https://" + item + "*"));
     }
     assert.ok(!s.urls.some(u => /member-api|lol-api|:\/\/\*\.op\.gg/.test(u)));
+    assert.ok(!s.urls.includes("https://content.overwolf.com/*"));
     s.listener({}, result => assert.equal(result.cancel, true));
   }
   f.proc.emit("exit");
